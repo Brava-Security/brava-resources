@@ -27,7 +27,8 @@ jobs:
           rc=0
           git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}"...HEAD -- 'rules/*.yml' > changed.txt
           while read -r file; do
-            if id=$(brava run sweep create --siem "$BRAVA_SIEM" --file "$file" --json | jq -er .id); then
+            name=$(yq '.name' "$file")
+            if id=$(brava run sweep create --siem "$BRAVA_SIEM" --rule "$name" --json | jq -er .id); then
               brava run sweep watch "$id" --fail-on high || { echo "::error file=$file::Brava checks failed (exit $?)"; rc=1; }
             else
               echo "::error file=$file::could not start the Brava check"; rc=1
