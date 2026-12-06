@@ -1,0 +1,273 @@
+# Stages 2 to 4 of the CrowdStrike Falcon Next-Gen SIEM detection-as-code pipeline: https://github.com/Brava-Security/brava-resources/tree/main/detections-as-code/github/pipeline/crowdstrike-ng-siem
+# Copy to .github/workflows/ and change the items listed under "Using them" in that README.
+name: detections-deploy
+on:
+  push:
+    branches: [main]
+    paths: ["rules/**.yml"]
+
+permissions:
+  contents: read
+
+env:
+  BRAVA_API_TOKEN: ${{ secrets.BRAVA_API_TOKEN }}
+  BRAVA_URL: https://console.brava.security
+
+jobs:
+  dev:
+    runs-on: ubuntu-latest
+    outputs:
+      rules: ${{ steps.changed.outputs.rules }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "brava-cli==0.4.0"
+      - run: brava doctor
+      - id: changed
+        name: List changed rules
+        run: |
+          base="${{ github.event.before }}"
+          # No usable "before" commit on a branch's first push or after a force-push.
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=HEAD~1
+          files=$(git diff --name-only --diff-filter=AM "$base" "${{ github.sha }}" -- 'rules/*.yml' | tr '\n' ' ')
+          echo "rules=$files" >> "$GITHUB_OUTPUT"
+      - name: Deploy to Dev and verify
+        env:
+          FALCON_BASE_URL: ${{ vars.FALCON_DEV_BASE_URL }}
+          FALCON_CID: ${{ vars.FALCON_DEV_CID }}
+          FALCON_CLIENT_ID: ${{ secrets.FALCON_DEV_CLIENT_ID }}
+          FALCON_CLIENT_SECRET: ${{ secrets.FALCON_DEV_CLIENT_SECRET }}
+          FILES: ${{ steps.changed.outputs.rules }}
+          BRAVA_TEST_GATE: ${{ vars.BRAVA_TEST_GATE || 'warn' }}
+        run: |
+          set -euo pipefail
+          FALCON_BASE_URL=${FALCON_BASE_URL%/}
+          # The API takes the CID in lower case, without the -NN checksum the console shows.
+          CID=${FALCON_CID%%-*}
+          CID=${CID,,}
+          rules_api=/correlation-rules/entities/rules/v1
+          token_file=$RUNNER_TEMP/falcon-token
+          response=$RUNNER_TEMP/falcon-response
+          # A token lasts 30 minutes and waiting for rules can take longer, so get a new one after 25.
+          falcon() {
+            local method=$1 path=$2; shift 2
+            if [ ! -s "$token_file" ] || [ $(( $(date +%s) - $(stat -c %Y "$token_file") )) -gt 1500 ]; then
+              curl -sS --fail-with-body -X POST "$FALCON_BASE_URL/oauth2/token" -o "$response" \
+                --data-urlencode "client_id=$FALCON_CLIENT_ID" --data-urlencode "client_secret=$FALCON_CLIENT_SECRET" \
+                || { cat "$response" >&2; return 1; }
+              jq -er .access_token "$response" > "$token_file" || return 1
+            fi
+            curl -sS --fail-with-body -X "$method" "$FALCON_BASE_URL$path" -o "$response" \
+              -H "Authorization: Bearer $(cat "$token_file")" -H "Content-Type: application/json" "$@" \
+              || { cat "$response" >&2; return 1; }
+            cat "$response"
+          }
+          # rule_id, not id: id names one version of the rule and changes on every edit.
+          rule_ids() {
+            local offset=0 page n total
+            while :; do
+              page=$(falcon GET "/correlation-rules/combined/rules/v1?limit=100&offset=$offset") || return 1
+              jq -r --arg n "$1" '(.resources // [])[] | select(.name == $n and .status != "deleting") | .rule_id // .id' <<<"$page"
+              n=$(jq '(.resources // []) | length' <<<"$page")
+              total=$(jq '.meta.pagination.total // 0' <<<"$page")
+              offset=$((offset + n))
+              if [ "$n" -eq 0 ] || [ "$offset" -ge "$total" ]; then break; fi
+            done
+          }
+          # CrowdStrike refuses changes while a rule is creating or updating, which can take many minutes.
+          wait_settled() {
+            local status
+            for _ in $(seq 1 270); do
+              status=$(falcon GET "$rules_api?ids=$1" | jq -r '.resources[0].status // "missing"') || return 1
+              case "$status" in
+                creating|updating) sleep 10 ;;
+                *) echo "$status"; return 0 ;;
+              esac
+            done
+            echo "rule $1 is still $status after 45 minutes" >&2
+            return 1
+          }
+          # Dev: always active, a match only raises a detection (never a case), and no notifications.
+          rule_body() {
+            yq -o=json '.' "$1" | jq -c --arg cid "$CID" --arg comment "Deployed from $GITHUB_REPOSITORY@$GITHUB_SHA" '
+              {name, description, severity, status, search, operation, mitre_attack}
+              | with_entries(select(.value != null))
+              | .mitre_attack //= []
+              | .comment = $comment
+              | .status = "active"
+              | .search.outcome = "detection"
+              | .notifications = []
+              | .guardrail_notifications = []'
+          }
+          # template_id and search.execution_mode are required on create: no template, run on the schedule.
+          create_rule() {
+            falcon POST "$rules_api" --data "$(jq -c --arg cid "$CID" '
+              . + {customer_id: $cid, template_id: ""}
+              | .search.execution_mode //= "scheduled"
+              | with_entries(select(.value != []))' <<<"$1")" \
+              | jq -er '.resources[0] | .rule_id // .id'
+          }
+          blocked=0
+          {
+            echo "### Brava detection tests (gate: $BRAVA_TEST_GATE)"
+            echo "| Rule | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for file in $FILES; do
+            name=$(yq -e '.name' "$file")
+            body=$(rule_body "$file")
+            ids=$(rule_ids "$name" | sort -u)
+            if [ "$(printf '%s' "$ids" | grep -c .)" -gt 1 ]; then
+              echo "::error file=$file::'$name' matches several rules in Dev: $(echo $ids). Delete or rename the extra ones."
+              exit 1
+            fi
+            rule_id=$ids
+            if [ -z "$rule_id" ]; then
+              rule_id=$(create_rule "$body")
+            else
+              wait_settled "$rule_id" > /dev/null
+              falcon PATCH "$rules_api" --data "$(jq -c --arg id "$rule_id" '[. + {id: $id}]' <<<"$body")" > /dev/null
+            fi
+            status=$(wait_settled "$rule_id")
+            [ "$status" = active ] || echo "::warning file=$file::'$name' ($rule_id) is $status in Dev after deploying"
+            echo "::group::Verify $name ($rule_id)"
+            rc=0
+            if id=$(brava run test create --siem "NG-SIEM Dev" --rule "$rule_id" --json | jq -er .id); then
+              brava run test watch "$id" --fail-on high || rc=$?
+            else
+              rc=1
+            fi
+            echo "::endgroup::"
+            case "$rc" in
+              0) result="passed" ;;
+              2) result="did not pass: the rule did not fire, a check failed, or a finding reached --fail-on" ;;
+              4) result="no answer: inconclusive or not telemetry-driven" ;;
+              3) result="timed out" ;;
+              *) result="could not run (exit $rc)" ;;
+            esac
+            echo "| \`$name\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -ne 0 ]; then
+              if [ "$BRAVA_TEST_GATE" = block ]; then
+                echo "::error file=$file::Brava test: $result"
+                blocked=1
+              else
+                echo "::warning file=$file::Brava test: $result (not blocking Prod: BRAVA_TEST_GATE=warn)"
+              fi
+            fi
+          done
+          exit "$blocked"
+
+  prod:
+    needs: dev
+    runs-on: ubuntu-latest
+    environment: ngsiem-prod   # optional: add required reviewers in the repository settings
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Prod
+        env:
+          FALCON_BASE_URL: ${{ vars.FALCON_PROD_BASE_URL }}
+          FALCON_CID: ${{ vars.FALCON_PROD_CID }}
+          FALCON_CLIENT_ID: ${{ secrets.FALCON_PROD_CLIENT_ID }}
+          FALCON_CLIENT_SECRET: ${{ secrets.FALCON_PROD_CLIENT_SECRET }}
+          FILES: ${{ needs.dev.outputs.rules }}
+        run: |
+          set -euo pipefail
+          FALCON_BASE_URL=${FALCON_BASE_URL%/}
+          # The API takes the CID in lower case, without the -NN checksum the console shows.
+          CID=${FALCON_CID%%-*}
+          CID=${CID,,}
+          rules_api=/correlation-rules/entities/rules/v1
+          token_file=$RUNNER_TEMP/falcon-token
+          response=$RUNNER_TEMP/falcon-response
+          # A token lasts 30 minutes and waiting for rules can take longer, so get a new one after 25.
+          falcon() {
+            local method=$1 path=$2; shift 2
+            if [ ! -s "$token_file" ] || [ $(( $(date +%s) - $(stat -c %Y "$token_file") )) -gt 1500 ]; then
+              curl -sS --fail-with-body -X POST "$FALCON_BASE_URL/oauth2/token" -o "$response" \
+                --data-urlencode "client_id=$FALCON_CLIENT_ID" --data-urlencode "client_secret=$FALCON_CLIENT_SECRET" \
+                || { cat "$response" >&2; return 1; }
+              jq -er .access_token "$response" > "$token_file" || return 1
+            fi
+            curl -sS --fail-with-body -X "$method" "$FALCON_BASE_URL$path" -o "$response" \
+              -H "Authorization: Bearer $(cat "$token_file")" -H "Content-Type: application/json" "$@" \
+              || { cat "$response" >&2; return 1; }
+            cat "$response"
+          }
+          # rule_id, not id: id names one version of the rule and changes on every edit.
+          rule_ids() {
+            local offset=0 page n total
+            while :; do
+              page=$(falcon GET "/correlation-rules/combined/rules/v1?limit=100&offset=$offset") || return 1
+              jq -r --arg n "$1" '(.resources // [])[] | select(.name == $n and .status != "deleting") | .rule_id // .id' <<<"$page"
+              n=$(jq '(.resources // []) | length' <<<"$page")
+              total=$(jq '.meta.pagination.total // 0' <<<"$page")
+              offset=$((offset + n))
+              if [ "$n" -eq 0 ] || [ "$offset" -ge "$total" ]; then break; fi
+            done
+          }
+          # CrowdStrike refuses changes while a rule is creating or updating, which can take many minutes.
+          wait_settled() {
+            local status
+            for _ in $(seq 1 270); do
+              status=$(falcon GET "$rules_api?ids=$1" | jq -r '.resources[0].status // "missing"') || return 1
+              case "$status" in
+                creating|updating) sleep 10 ;;
+                *) echo "$status"; return 0 ;;
+              esac
+            done
+            echo "rule $1 is still $status after 45 minutes" >&2
+            return 1
+          }
+          # Prod: the file as written. Each notification is sent to this CID.
+          rule_body() {
+            yq -o=json '.' "$1" | jq -c --arg cid "$CID" --arg comment "Deployed from $GITHUB_REPOSITORY@$GITHUB_SHA" '
+              {name, description, severity, status, search, operation, mitre_attack, notifications, guardrail_notifications}
+              | with_entries(select(.value != null))
+              | .mitre_attack //= []
+              | .comment = $comment
+              | .notifications = [(.notifications // [])[] | .config.cid = $cid]
+              | .guardrail_notifications = [(.guardrail_notifications // [])[] | .config.cid = $cid]'
+          }
+          # template_id and search.execution_mode are required on create: no template, run on the schedule.
+          create_rule() {
+            falcon POST "$rules_api" --data "$(jq -c --arg cid "$CID" '
+              . + {customer_id: $cid, template_id: ""}
+              | .search.execution_mode //= "scheduled"
+              | with_entries(select(.value != []))' <<<"$1")" \
+              | jq -er '.resources[0] | .rule_id // .id'
+          }
+          # The API refuses status inactive and a schedule change in one request, so send them one after the other.
+          update_rule() {
+            local patch
+            patch=$(jq -c --arg id "$1" '. + {id: $id} | del(.search.execution_mode)' <<<"$2")
+            if jq -e '.status == "inactive" and has("operation")' <<<"$patch" > /dev/null; then
+              falcon PATCH "$rules_api" --data "$(jq -c '[del(.operation)]' <<<"$patch")" > /dev/null
+              wait_settled "$1" > /dev/null
+              patch=$(jq -c '{id, operation}' <<<"$patch")
+            fi
+            falcon PATCH "$rules_api" --data "$(jq -c '[.]' <<<"$patch")" > /dev/null
+          }
+          for file in $FILES; do
+            name=$(yq -e '.name' "$file")
+            body=$(rule_body "$file")
+            ids=$(rule_ids "$name" | sort -u)
+            if [ "$(printf '%s' "$ids" | grep -c .)" -gt 1 ]; then
+              echo "::error file=$file::'$name' matches several rules in Prod: $(echo $ids). Delete or rename the extra ones."
+              exit 1
+            fi
+            rule_id=$ids
+            if [ -z "$rule_id" ]; then
+              rule_id=$(create_rule "$body")
+            else
+              wait_settled "$rule_id" > /dev/null
+              update_rule "$rule_id" "$body"
+            fi
+            status=$(wait_settled "$rule_id")
+            want=$(jq -r .status <<<"$body")
+            [ "$status" = "$want" ] || echo "::warning file=$file::'$name' ($rule_id) is $status in Prod after deploying, not $want"
+            echo "Deployed $name ($rule_id) to Prod"
+          done

@@ -1,0 +1,218 @@
+# Stages 2 to 4 of the SentinelOne detection-as-code pipeline: https://github.com/Brava-Security/brava-resources/tree/main/detections-as-code/github/pipeline/sentinelone
+# Copy to .github/workflows/ and change the items listed under "Using them" in that README.
+name: detections-deploy
+on:
+  push:
+    branches: [main]
+    paths: ["rules/**.yml"]
+
+permissions:
+  contents: read
+
+env:
+  BRAVA_API_TOKEN: ${{ secrets.BRAVA_API_TOKEN }}
+  BRAVA_URL: https://console.brava.security
+
+jobs:
+  dev:
+    runs-on: ubuntu-latest
+    outputs:
+      rules: ${{ steps.changed.outputs.rules }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "brava-cli==0.4.0"
+      - run: brava doctor
+      - id: changed
+        name: List changed rules
+        run: |
+          base="${{ github.event.before }}"
+          # No usable "before" commit on a branch's first push or after a force-push.
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=HEAD~1
+          files=$(git diff --name-only --diff-filter=AM "$base" "${{ github.sha }}" -- 'rules/*.yml' | tr '\n' ' ')
+          echo "rules=$files" >> "$GITHUB_OUTPUT"
+      - name: Deploy to Dev and verify
+        env:
+          S1_URL: ${{ vars.S1_DEV_URL }}
+          S1_TOKEN: ${{ secrets.S1_DEV_TOKEN }}
+          ACCOUNT_ID: ${{ vars.S1_DEV_ACCOUNT_ID }}
+          # Every alert carries the rule's description, so responders can tell Dev test alerts apart.
+          DESCRIPTION_NOTE: Deployed to Dev by the detection-as-code pipeline for testing. No response needed.
+          # SentinelOne activates a new or updated scheduled rule within an hour.
+          S1_ACTIVE_WAIT_MINUTES: "75"
+          FILES: ${{ steps.changed.outputs.rules }}
+          BRAVA_TEST_GATE: ${{ vars.BRAVA_TEST_GATE || 'warn' }}
+        run: |
+          set -euo pipefail
+          S1_URL=${S1_URL%/}
+          rules_api=/web/api/v2.1/cloud-detection/rules
+          s1() {
+            local method=$1 path=$2; shift 2
+            curl -sS --fail-with-body -X "$method" "$S1_URL$path" \
+              -H "Authorization: ApiToken $S1_TOKEN" -H "Content-Type: application/json" "$@"
+          }
+          # Without isLegacy=false and includeScheduledRules=true the list leaves scheduled rules out.
+          list_rules() {
+            s1 GET "$rules_api" -G --data-urlencode "accountIds=$ACCOUNT_ID" --data-urlencode isLegacy=false \
+              --data-urlencode includeScheduledRules=true --data-urlencode limit=1000 "$@"
+          }
+          # The API filters names by substring: keep exact matches, skip rules being deleted.
+          rule_ids() {
+            list_rules --data-urlencode "name__contains=$1" | jq -r --arg n "$1" '
+              if .pagination.nextCursor then error("more than 1000 rules contain this name") else
+              .data[] | select(.name == $n and (.status | IN("Deleting", "Deleted") | not)) | .id | tostring end'
+          }
+          rule_status() {
+            list_rules --data-urlencode "ids=$1" \
+              | jq -r --arg id "$1" '[.data[] | select((.id | tostring) == $id) | .status][0] // "missing"'
+          }
+          rule_body() {
+            yq -o=json '.' "$1" | jq -c --arg account "$ACCOUNT_ID" --arg note "$DESCRIPTION_NOTE" '{
+              data: ({
+                name,
+                description: ([.description // empty, $note | select(. != "")] | join("\n\n")),
+                severity,
+                queryType: "scheduled",
+                queryLang: "2.0",
+                status: "Active",
+                expirationMode: "Permanent",
+                treatAsThreat: "UNDEFINED",
+                networkQuarantine: false,
+                scheduledParams: {query, runIntervalMinutes, lookbackWindowMinutes, alertPerRow: false}
+              } + (if .coolOffMinutes then {coolOffSettings: {renotifyMinutes: .coolOffMinutes}} else {} end)),
+              filter: {accountIds: [$account]}
+            }'
+          }
+          files=() names=() deployed=()
+          for file in $FILES; do
+            name=$(yq -er '.name' "$file")
+            case "$name" in *,*)
+              echo "::error file=$file::'$name' contains a comma. SentinelOne reads commas in a name search as separators; rename the rule."
+              exit 1 ;;
+            esac
+            ids=$(rule_ids "$name")
+            if [ "$(printf '%s' "$ids" | grep -c .)" -gt 1 ]; then
+              echo "::error file=$file::'$name' matches several rules in Dev: $(echo $ids). Delete or rename the extra ones."
+              exit 1
+            fi
+            body=$(rule_body "$file")
+            rule_id=$ids
+            if [ -z "$rule_id" ]; then
+              rule_id=$(s1 POST "$rules_api" -d "$body" | jq -er '.data.id | tostring')
+            else
+              s1 PUT "$rules_api/$rule_id" -d "$body" > /dev/null
+            fi
+            # A new rule can be stored as Draft whatever status it was sent with.
+            s1 PUT "$rules_api/enable" -d "$(jq -nc --arg id "$rule_id" '{filter: {ids: [$id]}}')" > /dev/null
+            files+=("$file") names+=("$name") deployed+=("$rule_id")
+          done
+          blocked=0
+          {
+            echo "### Brava detection tests (gate: $BRAVA_TEST_GATE)"
+            echo "| Rule | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          deadline=$((SECONDS + S1_ACTIVE_WAIT_MINUTES * 60))
+          for i in "${!deployed[@]}"; do
+            file=${files[$i]} name=${names[$i]} rule_id=${deployed[$i]}
+            echo "::group::Verify $name ($rule_id)"
+            rc=0
+            while [ "$(rule_status "$rule_id")" = Activating ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 60; done
+            if [ "$(rule_status "$rule_id")" = Activating ]; then
+              rc=3
+            elif id=$(brava run test create --siem "SentinelOne Dev" --rule "$rule_id" --json | jq -er .id); then
+              brava run test watch "$id" --fail-on high || rc=$?
+            else
+              rc=1
+            fi
+            echo "::endgroup::"
+            case "$rc" in
+              0) result="passed" ;;
+              2) result="did not pass: the rule did not fire, a check failed, or a finding reached --fail-on" ;;
+              4) result="no answer: inconclusive or not telemetry-driven" ;;
+              3) result="timed out" ;;
+              *) result="could not run (exit $rc)" ;;
+            esac
+            echo "| \`$name\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -ne 0 ]; then
+              if [ "$BRAVA_TEST_GATE" = block ]; then
+                echo "::error file=$file::Brava test: $result"
+                blocked=1
+              else
+                echo "::warning file=$file::Brava test: $result (not blocking Prod: BRAVA_TEST_GATE=warn)"
+              fi
+            fi
+          done
+          exit "$blocked"
+
+  prod:
+    needs: dev
+    runs-on: ubuntu-latest
+    environment: sentinelone-prod   # optional: add required reviewers in the repository settings
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Prod
+        env:
+          S1_URL: ${{ vars.S1_PROD_URL }}
+          S1_TOKEN: ${{ secrets.S1_PROD_TOKEN }}
+          ACCOUNT_ID: ${{ vars.S1_PROD_ACCOUNT_ID }}
+          DESCRIPTION_NOTE: ""
+          FILES: ${{ needs.dev.outputs.rules }}
+        run: |
+          set -euo pipefail
+          S1_URL=${S1_URL%/}
+          rules_api=/web/api/v2.1/cloud-detection/rules
+          s1() {
+            local method=$1 path=$2; shift 2
+            curl -sS --fail-with-body -X "$method" "$S1_URL$path" \
+              -H "Authorization: ApiToken $S1_TOKEN" -H "Content-Type: application/json" "$@"
+          }
+          # Without isLegacy=false and includeScheduledRules=true the list leaves scheduled rules out.
+          list_rules() {
+            s1 GET "$rules_api" -G --data-urlencode "accountIds=$ACCOUNT_ID" --data-urlencode isLegacy=false \
+              --data-urlencode includeScheduledRules=true --data-urlencode limit=1000 "$@"
+          }
+          # The API filters names by substring: keep exact matches, skip rules being deleted.
+          rule_ids() {
+            list_rules --data-urlencode "name__contains=$1" | jq -r --arg n "$1" '
+              if .pagination.nextCursor then error("more than 1000 rules contain this name") else
+              .data[] | select(.name == $n and (.status | IN("Deleting", "Deleted") | not)) | .id | tostring end'
+          }
+          rule_body() {
+            yq -o=json '.' "$1" | jq -c --arg account "$ACCOUNT_ID" --arg note "$DESCRIPTION_NOTE" '{
+              data: ({
+                name,
+                description: ([.description // empty, $note | select(. != "")] | join("\n\n")),
+                severity,
+                queryType: "scheduled",
+                queryLang: "2.0",
+                status: "Active",
+                expirationMode: "Permanent",
+                treatAsThreat: "UNDEFINED",
+                networkQuarantine: false,
+                scheduledParams: {query, runIntervalMinutes, lookbackWindowMinutes, alertPerRow: false}
+              } + (if .coolOffMinutes then {coolOffSettings: {renotifyMinutes: .coolOffMinutes}} else {} end)),
+              filter: {accountIds: [$account]}
+            }'
+          }
+          for file in $FILES; do
+            name=$(yq -er '.name' "$file")
+            ids=$(rule_ids "$name")
+            if [ "$(printf '%s' "$ids" | grep -c .)" -gt 1 ]; then
+              echo "::error file=$file::'$name' matches several rules in Prod: $(echo $ids). Delete or rename the extra ones."
+              exit 1
+            fi
+            body=$(rule_body "$file")
+            rule_id=$ids
+            if [ -z "$rule_id" ]; then
+              rule_id=$(s1 POST "$rules_api" -d "$body" | jq -er '.data.id | tostring')
+            else
+              s1 PUT "$rules_api/$rule_id" -d "$body" > /dev/null
+            fi
+            s1 PUT "$rules_api/enable" -d "$(jq -nc --arg id "$rule_id" '{filter: {ids: [$id]}}')" > /dev/null
+            echo "Deployed $name ($rule_id) to Prod"
+          done

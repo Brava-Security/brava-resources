@@ -1,0 +1,214 @@
+# Stages 2 to 4 of the Splunk detection-as-code pipeline: https://github.com/Brava-Security/brava-resources/tree/main/detections-as-code/github/pipeline/splunk#stage-2-deploy-to-dev
+# Copy to .github/workflows/ and change the items listed under "Using them" in that README.
+name: detections-deploy
+on:
+  push:
+    branches: [main]
+    paths: ["rules/**.yml"]
+
+permissions:
+  contents: read
+
+env:
+  BRAVA_API_TOKEN: ${{ secrets.BRAVA_API_TOKEN }}
+  BRAVA_URL: https://console.brava.security
+  SPLUNK_APP: ${{ vars.SPLUNK_APP || 'search' }}
+  # Rule file (as JSON) to a form-encoded saved-search body. $env "dev": scheduled, no alert actions; "prod": alerting as in the file.
+  SAVED_SEARCH_FIELDS: |
+    def cron($m):
+      if $m < 60 then "*/\($m) * * * *"
+      elif $m == 1440 then "0 0 * * *"
+      elif $m % 60 == 0 and $m > 60 and 24 % ($m / 60 | floor) == 0 then "0 */\($m / 60 | floor) * * *"
+      else "0 * * * *" end;
+    . as $r
+    | {informational: "1", low: "3", medium: "4", high: "5"}[$r.severity | tostring] as $sev
+    | if ($r.name | type) != "string" or ($r.description | type) != "string" or ($r.search | type) != "string"
+         or ($r.schedule.run_every_minutes | type) != "number" or ($r.schedule.lookback_minutes | type) != "number"
+         or $sev == null
+         or ($r.enterprise_security != null and ($r.enterprise_security.security_domain | type) != "string")
+      then error("needs name, description, search, schedule.run_every_minutes, schedule.lookback_minutes, severity (informational, low, medium or high) and, with enterprise_security, its security_domain")
+      else . end
+    | $r.schedule.lookback_minutes as $lb
+    | ($r.schedule.lag_minutes // 0) as $lag
+    | {
+        search: ($r.search | sub("\\s+$"; "")),
+        description: $r.description,
+        is_scheduled: "1",
+        cron_schedule: cron($r.schedule.run_every_minutes),
+        "dispatch.earliest_time": (if $lag > 0 then "-\($lb + $lag)m@m" else "-\($lb)m" end),
+        "dispatch.latest_time": (if $lag > 0 then "-\($lag)m@m" else "now" end),
+        alert_type: "number of events",
+        alert_comparator: "greater than",
+        alert_threshold: "0",
+        "alert.digest_mode": "1",
+        "alert.track": "1",
+        "alert.severity": $sev,
+        disabled: "0"
+      }
+    + (if $r.throttle == null then {} else
+        {"alert.suppress": "1", "alert.suppress.period": "\($lb)m"}
+        + (if ($r.throttle.fields // []) == [] then {} else {"alert.suppress.fields": ($r.throttle.fields | join(","))} end)
+      end)
+    + (if $r.enterprise_security == null then {} else {
+        "action.correlationsearch.enabled": "1",
+        "action.correlationsearch.label": $r.name,
+        "action.correlationsearch.annotations": ({mitre_attack: ($r.enterprise_security.mitre_attack // [])} | tojson),
+        actions: "notable",
+        "action.notable": "1",
+        "action.notable.param.rule_title": $r.name,
+        "action.notable.param.rule_description": $r.description,
+        "action.notable.param.security_domain": $r.enterprise_security.security_domain,
+        "action.notable.param.severity": $r.severity
+      } end)
+    + (if $env == "prod" then (($r.alert_settings // {}) | map_values(tostring))
+       else {actions: "", "alert.track": "0"} + (if $r.enterprise_security == null then {} else {"action.notable": "0"} end)
+       end)
+    | to_entries | map("\(.key | @uri)=\(.value | @uri)") | join("&")
+
+jobs:
+  dev:
+    runs-on: ubuntu-latest
+    outputs:
+      rules: ${{ steps.changed.outputs.rules }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "brava-cli==0.4.0"
+      - run: brava doctor
+      - id: changed
+        name: List changed rules
+        run: |
+          base="${{ github.event.before }}"
+          # No usable "before" commit on a branch's first push or after a force-push.
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=HEAD~1
+          files=$(git diff --name-only --diff-filter=AM "$base" "${{ github.sha }}" -- 'rules/*.yml' | tr '\n' ' ')
+          echo "rules=$files" >> "$GITHUB_OUTPUT"
+      - name: Deploy to Dev and verify
+        env:
+          SPLUNK_URL: ${{ vars.SPLUNK_DEV_URL }}
+          SPLUNK_TOKEN: ${{ secrets.SPLUNK_DEV_TOKEN }}
+          FILES: ${{ steps.changed.outputs.rules }}
+          BRAVA_TEST_GATE: ${{ vars.BRAVA_TEST_GATE || 'warn' }}
+        run: |
+          set -euo pipefail
+          # Every saved search with this exact name, in any app and of any owner, into found.json.
+          find_rule() {
+            code=$(curl -sS -o found.json -w '%{http_code}' -H "Authorization: Bearer $SPLUNK_TOKEN" \
+              "$SPLUNK_URL/servicesNS/-/-/saved/searches/$enc?output_mode=json")
+            case "$code" in
+              200) ;;
+              404) echo '{"entry": []}' > found.json ;;
+              *) echo "::error file=$file::Splunk answered HTTP $code looking up '$name': $(jq -r '[.messages[]?.text] | join(" ")' found.json 2>/dev/null || true)"; exit 1 ;;
+            esac
+          }
+          post() {
+            if ! out=$(curl -sS --fail-with-body -H "Authorization: Bearer $SPLUNK_TOKEN" --data-binary "$2&output_mode=json" "$1"); then
+              echo "::error file=$file::Splunk refused '$name': $(jq -r '[.messages[]?.text] | join(" ")' <<< "$out" 2>/dev/null || echo "$out")"
+              exit 1
+            fi
+          }
+          blocked=0
+          {
+            echo "### Brava detection tests (gate: $BRAVA_TEST_GATE)"
+            echo "| Rule | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for file in $FILES; do
+            name=$(yq -r '.name' "$file")
+            body=$(yq -o=json '.' "$file" | jq -er --arg env dev "$SAVED_SEARCH_FIELDS") \
+              || { echo "::error file=$file::not a valid rule file"; exit 1; }
+            enc=$(jq -rn --arg s "$name" '$s | @uri')
+            find_rule
+            count=$(jq '.entry | length' found.json)
+            if [ "$count" -gt 1 ]; then
+              echo "::error file=$file::'$name' matches several saved searches in Dev: $(jq -r '[.entry[].id] | join(" ")' found.json). Delete or rename the extra ones."
+              exit 1
+            fi
+            if [ "$count" -eq 0 ]; then
+              path="servicesNS/nobody/$SPLUNK_APP/saved/searches/$enc"
+              post "$SPLUNK_URL/servicesNS/nobody/$SPLUNK_APP/saved/searches" "name=$enc&$body"
+            else
+              # Shared searches are edited through "nobody": through the owner, Splunk would fork a private copy.
+              path=$(jq -r --arg n "$enc" '.entry[0].acl
+                | "servicesNS/\(if .sharing == "user" then .owner else "nobody" end | @uri)/\(.app | @uri)/saved/searches/\($n)"' found.json)
+              post "$SPLUNK_URL/$path" "$body"
+            fi
+            echo "::group::Verify $name"
+            rc=0
+            if id=$(brava run test create --siem "Splunk Dev" --rule "$name" --json | jq -er .id); then
+              brava run test watch "$id" --fail-on high || rc=$?
+            else
+              rc=1
+            fi
+            echo "::endgroup::"
+            case "$rc" in
+              0) result="passed" ;;
+              2) result="did not pass: the rule did not fire, a check failed, or a finding reached --fail-on" ;;
+              4) result="no answer: inconclusive or not telemetry-driven" ;;
+              3) result="timed out" ;;
+              *) result="could not run (exit $rc)" ;;
+            esac
+            echo "| \`$name\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -ne 0 ]; then
+              if [ "$BRAVA_TEST_GATE" = block ]; then
+                echo "::error file=$file::Brava test: $result"
+                blocked=1
+              else
+                echo "::warning file=$file::Brava test: $result (not blocking Prod: BRAVA_TEST_GATE=warn)"
+              fi
+            fi
+          done
+          exit "$blocked"
+
+  prod:
+    needs: dev
+    runs-on: ubuntu-latest
+    environment: splunk-prod   # optional: add required reviewers in the repository settings
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Prod
+        env:
+          SPLUNK_URL: ${{ vars.SPLUNK_PROD_URL }}
+          SPLUNK_TOKEN: ${{ secrets.SPLUNK_PROD_TOKEN }}
+          FILES: ${{ needs.dev.outputs.rules }}
+        run: |
+          set -euo pipefail
+          find_rule() {
+            code=$(curl -sS -o found.json -w '%{http_code}' -H "Authorization: Bearer $SPLUNK_TOKEN" \
+              "$SPLUNK_URL/servicesNS/-/-/saved/searches/$enc?output_mode=json")
+            case "$code" in
+              200) ;;
+              404) echo '{"entry": []}' > found.json ;;
+              *) echo "::error file=$file::Splunk answered HTTP $code looking up '$name': $(jq -r '[.messages[]?.text] | join(" ")' found.json 2>/dev/null || true)"; exit 1 ;;
+            esac
+          }
+          post() {
+            if ! out=$(curl -sS --fail-with-body -H "Authorization: Bearer $SPLUNK_TOKEN" --data-binary "$2&output_mode=json" "$1"); then
+              echo "::error file=$file::Splunk refused '$name': $(jq -r '[.messages[]?.text] | join(" ")' <<< "$out" 2>/dev/null || echo "$out")"
+              exit 1
+            fi
+          }
+          for file in $FILES; do
+            name=$(yq -r '.name' "$file")
+            body=$(yq -o=json '.' "$file" | jq -er --arg env prod "$SAVED_SEARCH_FIELDS") \
+              || { echo "::error file=$file::not a valid rule file"; exit 1; }
+            enc=$(jq -rn --arg s "$name" '$s | @uri')
+            find_rule
+            count=$(jq '.entry | length' found.json)
+            if [ "$count" -gt 1 ]; then
+              echo "::error file=$file::'$name' matches several saved searches in Prod: $(jq -r '[.entry[].id] | join(" ")' found.json). Delete or rename the extra ones."
+              exit 1
+            fi
+            if [ "$count" -eq 0 ]; then
+              post "$SPLUNK_URL/servicesNS/nobody/$SPLUNK_APP/saved/searches" "name=$enc&$body"
+            else
+              path=$(jq -r --arg n "$enc" '.entry[0].acl
+                | "servicesNS/\(if .sharing == "user" then .owner else "nobody" end | @uri)/\(.app | @uri)/saved/searches/\($n)"' found.json)
+              post "$SPLUNK_URL/$path" "$body"
+            fi
+            echo "Deployed $name to Prod"
+          done
