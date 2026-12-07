@@ -1,0 +1,27 @@
+# "Delete the rule from Dev after testing", once it is in Prod: https://github.com/Brava-Security/brava-resources/tree/main/detections-as-code/github/pipeline/splunk#delete-the-rule-from-dev-after-testing-optional
+# Not a complete workflow: add this job under jobs: in detections-deploy.yml.
+  dev-cleanup:
+    needs: [dev, prod]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete the tested rules from Dev
+        env:
+          SPLUNK_URL: ${{ vars.SPLUNK_DEV_URL }}
+          SPLUNK_TOKEN: ${{ secrets.SPLUNK_DEV_TOKEN }}
+          FILES: ${{ needs.dev.outputs.rules }}
+        run: |
+          set -euo pipefail
+          for file in $FILES; do
+            name=$(yq -r '.name' "$file")
+            enc=$(jq -rn --arg s "$name" '$s | @uri')
+            code=$(curl -sS -o found.json -w '%{http_code}' -H "Authorization: Bearer $SPLUNK_TOKEN" \
+              "$SPLUNK_URL/servicesNS/-/-/saved/searches/$enc?output_mode=json")
+            [ "$code" = 404 ] && continue
+            [ "$code" = 200 ] || { echo "::error file=$file::Splunk answered HTTP $code looking up '$name'"; exit 1; }
+            # Shared searches are deleted through "nobody", as they are edited.
+            for path in $(jq -r --arg n "$enc" '.entry[].acl
+              | "servicesNS/\(if .sharing == "user" then .owner else "nobody" end | @uri)/\(.app | @uri)/saved/searches/\($n)"' found.json); do
+              curl -sS --fail-with-body -X DELETE -H "Authorization: Bearer $SPLUNK_TOKEN" "$SPLUNK_URL/$path?output_mode=json" > /dev/null
+            done
+          done

@@ -1,0 +1,40 @@
+# "Delete the rule from Dev after testing", once it is in Prod: https://github.com/Brava-Security/brava-resources/tree/main/detections-as-code/github/pipeline/sentinelone
+# Not a complete workflow: add this job under jobs: in detections-deploy.yml.
+  dev-cleanup:
+    needs: [dev, prod]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete the tested rules from Dev
+        env:
+          S1_URL: ${{ vars.S1_DEV_URL }}
+          S1_TOKEN: ${{ secrets.S1_DEV_TOKEN }}
+          ACCOUNT_ID: ${{ vars.S1_DEV_ACCOUNT_ID }}
+          FILES: ${{ needs.dev.outputs.rules }}
+        run: |
+          set -euo pipefail
+          S1_URL=${S1_URL%/}
+          rules_api=/web/api/v2.1/cloud-detection/rules
+          s1() {
+            local method=$1 path=$2; shift 2
+            curl -sS --fail-with-body -X "$method" "$S1_URL$path" \
+              -H "Authorization: ApiToken $S1_TOKEN" -H "Content-Type: application/json" "$@"
+          }
+          # Without isLegacy=false and includeScheduledRules=true the list leaves scheduled rules out.
+          rule_ids() {
+            s1 GET "$rules_api" -G --data-urlencode "accountIds=$ACCOUNT_ID" --data-urlencode isLegacy=false \
+              --data-urlencode includeScheduledRules=true --data-urlencode limit=1000 \
+              --data-urlencode "name__contains=$1" \
+              | jq -r --arg n "$1" '.data[] | select(.name == $n and (.status | IN("Deleting", "Deleted") | not)) | .id | tostring'
+          }
+          for file in $FILES; do
+            name=$(yq -er '.name' "$file")
+            # A delete can leave a rule that was still activating only disabled: repeat for what is still listed.
+            for attempt in 1 2 3; do
+              ids=$(rule_ids "$name")
+              [ -n "$ids" ] || break
+              s1 DELETE "$rules_api" -d "$(printf '%s\n' $ids | jq -R . | jq -sc '{filter: {ids: .}}')" > /dev/null
+              sleep $((attempt * 5))
+            done
+            [ -z "$(rule_ids "$name")" ] || echo "::warning file=$file::$name is still listed in Dev; delete it in SentinelOne"
+          done

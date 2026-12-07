@@ -1,0 +1,52 @@
+# "Delete the rule from Dev after testing", once it is in Prod: https://github.com/Brava-Security/brava-resources/tree/main/detections-as-code/github/pipeline/crowdstrike-ng-siem
+# Not a complete workflow: add this job under jobs: in detections-deploy.yml.
+  dev-cleanup:
+    needs: [dev, prod]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete the tested rules from Dev
+        env:
+          FALCON_BASE_URL: ${{ vars.FALCON_DEV_BASE_URL }}
+          FALCON_CLIENT_ID: ${{ secrets.FALCON_DEV_CLIENT_ID }}
+          FALCON_CLIENT_SECRET: ${{ secrets.FALCON_DEV_CLIENT_SECRET }}
+          FILES: ${{ needs.dev.outputs.rules }}
+        run: |
+          set -euo pipefail
+          FALCON_BASE_URL=${FALCON_BASE_URL%/}
+          rules_api=/correlation-rules/entities/rules/v1
+          token_file=$RUNNER_TEMP/falcon-token
+          response=$RUNNER_TEMP/falcon-response
+          # A token lasts 30 minutes, so get a new one after 25.
+          falcon() {
+            local method=$1 path=$2; shift 2
+            if [ ! -s "$token_file" ] || [ $(( $(date +%s) - $(stat -c %Y "$token_file") )) -gt 1500 ]; then
+              curl -sS --fail-with-body -X POST "$FALCON_BASE_URL/oauth2/token" -o "$response" \
+                --data-urlencode "client_id=$FALCON_CLIENT_ID" --data-urlencode "client_secret=$FALCON_CLIENT_SECRET" \
+                || { cat "$response" >&2; return 1; }
+              jq -er .access_token "$response" > "$token_file" || return 1
+            fi
+            curl -sS --fail-with-body -X "$method" "$FALCON_BASE_URL$path" -o "$response" \
+              -H "Authorization: Bearer $(cat "$token_file")" -H "Content-Type: application/json" "$@" \
+              || { cat "$response" >&2; return 1; }
+            cat "$response"
+          }
+          # rule_id, not id: id names one version of the rule and changes on every edit.
+          rule_ids() {
+            local offset=0 page n total
+            while :; do
+              page=$(falcon GET "/correlation-rules/combined/rules/v1?limit=100&offset=$offset") || return 1
+              jq -r --arg n "$1" '(.resources // [])[] | select(.name == $n and .status != "deleting") | .rule_id // .id' <<<"$page"
+              n=$(jq '(.resources // []) | length' <<<"$page")
+              total=$(jq '.meta.pagination.total // 0' <<<"$page")
+              offset=$((offset + n))
+              if [ "$n" -eq 0 ] || [ "$offset" -ge "$total" ]; then break; fi
+            done
+          }
+          for file in $FILES; do
+            name=$(yq -e '.name' "$file")
+            ids=$(rule_ids "$name" | sort -u)
+            for id in $ids; do
+              falcon DELETE "$rules_api?ids=$id" > /dev/null
+            done
+          done
