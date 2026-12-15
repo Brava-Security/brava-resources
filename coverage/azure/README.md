@@ -88,16 +88,16 @@ terraform apply \
 
 # Attack Simulation — Azure Footprint
 
-Separately from the read-only scanner above, the **attack-simulation footprint** is the Entra ID app the Brava runner authenticates *as* to execute simulations and collect telemetry in a subscription. It grants broader, write-capable access (`Contributor`, `Role Based Access Control Administrator`, `Security Reader`, `Monitoring Reader`) at subscription scope.
+Separately from the read-only scanner above, the **attack-simulation footprint** is the Entra ID app the Brava runner authenticates *as* to execute simulations and collect telemetry. It grants broader, write-capable access (`Contributor`, `Role Based Access Control Administrator`, `Security Reader`, `Monitoring Reader`) at management-group or subscription scope.
 
-Two equivalent ways to deploy it — pick one:
+Two ways to deploy it — pick one:
 
-| File | Tooling | Use when |
-|---|---|---|
-| `runner_footprint_role_azure.tf` | Terraform | You already manage Azure with Terraform. |
-| `runner_footprint_role_azure.sh` | Azure CLI (`az`) | You don't use Terraform. Same result, no state file. |
+| File | Tooling | Scope | Use when |
+|---|---|---|---|
+| `runner_footprint_role_azure.tf` | Terraform (`>= 1.5`) | Single subscription, subscription list (`target_subscription_ids`), or non-prod management group(s) (`management_group_ids`) | Recommended for multi-subscription / management-group onboarding or Terraform-managed Azure. |
+| `runner_footprint_role_azure.sh` | Azure CLI (`az`) | **Single subscription only** | You want a single sandbox subscription without Terraform or a state file. |
 
-Both produce the identical footprint and print the same values to submit to Brava.
+Both create the same Entra ID app registration, service principal, Cognito WIF federated credential, and 4 RBAC roles; only `runner_footprint_role_azure.tf` supports management-group (`management_group_ids`, optional `host_subscription_in_management_group`) and multi-subscription (`target_subscription_ids`) scope.
 
 ## Inputs from Brava (WIF mode)
 
@@ -108,9 +108,32 @@ Find both in **Detections → Settings → Runners** on your Azure runner card:
 | Cognito Identity **Pool** ID | Federated credential *audience* |
 | Cognito **Identity** ID | Federated credential *subject* |
 
-## Run — Azure CLI script
+## Run — Terraform (`runner_footprint_role_azure.tf`)
 
-Log in first (`az login`). The script is idempotent — safe to re-run.
+```bash
+# Non-prod management group(s) (recommended for tenant-wide non-prod coverage)
+terraform init
+terraform apply \
+  -var="tenant_id=<AZURE_TENANT_ID>" \
+  -var="subscription_id=<DEFAULT_SUBSCRIPTION_ID>" \
+  -var='management_group_ids=["<NON_PROD_MG_ID>"]' \
+  -var="brava_cognito_identity_pool_id=<PROVIDED_BY_BRAVA>" \
+  -var="brava_cognito_identity_id=<PROVIDED_BY_BRAVA>"
+
+# Or an explicit subscription list (include subscription_id to keep roles on it)
+terraform apply \
+  -var="tenant_id=<AZURE_TENANT_ID>" \
+  -var="subscription_id=<DEFAULT_SUBSCRIPTION_ID>" \
+  -var='target_subscription_ids=["<DEFAULT_SUBSCRIPTION_ID>","<SECOND_SUBSCRIPTION_ID>"]' \
+  -var="brava_cognito_identity_pool_id=<PROVIDED_BY_BRAVA>" \
+  -var="brava_cognito_identity_id=<PROVIDED_BY_BRAVA>"
+```
+
+Pass `-var="host_subscription_in_management_group=true"` in management-group mode if `subscription_id` already sits inside an enrolled management group (or is a dedicated non-target host subscription) and you do not want direct host-subscription role assignments. Use `terraform output enrolled_management_group_ids` and `terraform output enrolled_subscription_ids` to verify enrolled scopes.
+
+## Run — Azure CLI script (single subscription only)
+
+Log in first (`az login`). The script is idempotent — safe to re-run. For management-group or multi-subscription onboarding, use `runner_footprint_role_azure.tf` above.
 
 ### Workload Identity Federation (recommended, no secret)
 
