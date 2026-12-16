@@ -178,12 +178,18 @@ provider "azurerm" {
 
 # ── App registration + service principal ───────────────────────────────────
 
+# Resolve the caller's object ID so non-Global-Admin operators own the app they
+# create and can attach the service principal and federated credential.
+data "azuread_client_config" "current" {}
+
 # The footprint app. The runner federates into this tenant as this app and acts
 # with the RBAC roles assigned below.
 resource "azuread_application" "footprint" {
   display_name = var.application_name
+  owners       = [data.azuread_client_config.current.object_id]
 
   lifecycle {
+    ignore_changes = [owners]
     precondition {
       condition     = !var.host_subscription_in_management_group || length(local.normalized_management_group_ids) > 0
       error_message = "host_subscription_in_management_group = true requires at least one management group in management_group_ids."
@@ -193,6 +199,11 @@ resource "azuread_application" "footprint" {
 
 resource "azuread_service_principal" "footprint" {
   client_id = azuread_application.footprint.client_id
+  owners    = [data.azuread_client_config.current.object_id]
+
+  lifecycle {
+    ignore_changes = [owners]
+  }
 }
 
 # WIF (default): federated identity credential trusting Brava's AWS Cognito.
