@@ -4,8 +4,11 @@ on:
   push:
     branches: [main]
     paths:
-      - '**/*.tf'
-      - '**/*.sh'
+      - 'coverage/**/*.tf'
+      - 'coverage/**/*.sh'
+      - 'pipelines/**/*.tf'
+      - 'pipelines/**/*.sh'
+      - '.github/workflows/publish-assets.yml'
   workflow_dispatch:   # lets you trigger a manual republish
 
 permissions:
@@ -20,16 +23,16 @@ jobs:
       - name: Collect asset files (flatten into dist/)
         run: |
           set -euo pipefail
-          # release assets are a flat namespace — fail loudly if two files share a basename
-          dups=$(find . \( -path ./.git -o -path ./.github -o -path ./dist \) -prune -o \
-            -type f \( -name '*.tf' -o -name '*.sh' \) -printf '%f\n' | sort | uniq -d)
+          # Only coverage/ and pipelines/ hold downloadable onboarding assets;
+          # detections-as-code/ contains per-SIEM workflow snippets that share basenames.
+          # Release assets are a flat namespace — fail loudly if two published assets share a basename.
+          dups=$(find coverage pipelines -type f \( -name '*.tf' -o -name '*.sh' \) -printf '%f\n' | sort | uniq -d)
           if [ -n "$dups" ]; then
             echo "::error::Duplicate asset basenames would clobber each other: $dups"
             exit 1
           fi
           mkdir -p dist
-          find . \( -path ./.git -o -path ./.github -o -path ./dist \) -prune -o \
-            -type f \( -name '*.tf' -o -name '*.sh' \) -exec cp {} dist/ \;
+          find coverage pipelines -type f \( -name '*.tf' -o -name '*.sh' \) -exec cp {} dist/ \;
           # record the published file set in the CI log for auditing
           ls -l dist
 
