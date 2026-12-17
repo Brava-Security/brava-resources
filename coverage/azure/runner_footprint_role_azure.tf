@@ -17,7 +17,8 @@ terraform {
 #
 # Creates the Entra ID app registration the Brava runner authenticates AS to
 # execute attack simulations and collect telemetry in this subscription, an
-# explicit list of subscriptions, or non-prod management groups.
+# explicit list of subscriptions, or management groups (the Tenant Root Group,
+# whose ID is the tenant ID, covers every subscription in the tenant).
 #
 # Authentication footprint model - our identity, your grant, no customer secret
 # the runner runs in Brava's scope and federates into
@@ -45,7 +46,7 @@ variable "subscription_id" {
 variable "management_group_ids" {
   type        = set(string)
   default     = []
-  description = "Optional set of non-prod Azure Management Group IDs (e.g. [\"mg-nonprod\"] or [\"/providers/Microsoft.Management/managementGroups/mg-nonprod\"]) on which to grant simulation RBAC roles so child subscriptions inherit access."
+  description = "Optional set of Azure Management Group IDs (e.g. [\"mg-nonprod\"] or [\"/providers/Microsoft.Management/managementGroups/mg-nonprod\"]) on which to grant simulation RBAC roles so child subscriptions inherit access. To cover every subscription in the tenant, including production and ones created later, use the Tenant Root Group, whose ID is the tenant ID."
 
   validation {
     condition = alltrue([
@@ -297,13 +298,6 @@ resource "azurerm_role_assignment" "management_group_roles" {
   role_definition_name = each.value.role
   principal_id         = azuread_service_principal.footprint.object_id
   principal_type       = "ServicePrincipal"
-
-  lifecycle {
-    precondition {
-      condition     = !contains(local.normalized_management_group_ids, "/providers/Microsoft.Management/managementGroups/${lower(trimspace(var.tenant_id))}")
-      error_message = "management_group_ids must not include the Tenant Root Group (tenant_id), as enrolling it would grant simulation RBAC across production subscriptions."
-    }
-  }
 }
 
 resource "azurerm_role_assignment" "subscription_roles" {
